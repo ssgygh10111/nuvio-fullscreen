@@ -1,4 +1,4 @@
-name: Patch latest Nuvio Enhanced (betas included: they have Plex / media servers)
+name: "Patch latest Nuvio Enhanced (betas included, they have Plex media servers)"
 
 on:
   schedule:
