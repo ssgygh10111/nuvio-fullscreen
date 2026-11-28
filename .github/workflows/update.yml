@@ -1,4 +1,4 @@
-name: Patch latest Nuvio Enhanced
+name: Patch latest Nuvio Enhanced (betas included: they have Plex / media servers)
 
 on:
   schedule:
@@ -26,7 +26,7 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           for r in json.load(open("releases.json")):
-              if r.get("draft") or r.get("prerelease"):
+              if r.get("draft"):
                   continue
               ipa = next((a for a in r["assets"] if a["name"].lower().endswith(".ipa")), None)
               if ipa:
