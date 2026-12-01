@@ -67,3 +67,64 @@ lines[inv2:inv2] = ['    const-string %s, "%s"' % (m2.group("v"), BACK), '']
 s = "\n".join(lines)
 open(p, "w", encoding="utf-8").write(s)
 print("patched: read-ahead", READ_AHEAD, "back", BACK, "+ stream-lavf-o via", meth)
+
+# 3) Plex server subtitles: label "ARPX عربي" / "ARPX English" (Subtitle.label), via com/nuvio/tv/ArpxLabel
+import shutil
+plex = None
+for dp, dn, fn in os.walk(root):
+    for f in fn:
+        if f.endswith(".smali"):
+            q = os.path.join(dp, f)
+            t = open(q, encoding="utf-8").read()
+            if 'const-string v7, "plex:"' in t or ('"plex:"' in t and "Lcom/nuvio/tv/domain/model/Subtitle;-><init>" in t):
+                plex = q
+if not plex:
+    sys.exit("Plex subtitle builder not found")
+t = open(plex, encoding="utf-8").read()
+i = t.index('"plex:"')
+j = t.index("Lcom/nuvio/tv/domain/model/Subtitle;-><init>", i)
+blk = t[i:j]
+#mlang = re.search(r'move-object (v\d+), v\d+\n(?:\s*\n|\s*\.line \d+\n)*\s*goto :goto_\d+\n(?:.*\n)*?\s*const-string v\d+, "und"', blk)
+# lang register = the register that holds the language before the Subtitle constructor: find "const-string vX, \"und\"" then the move-object into the final lang reg
+rng = re.search(r'invoke-direct/range \{v(\d+) \.\. v(\d+)\}, Lcom/nuvio/tv/domain/model/Subtitle;', t[j-80:j+60])
+if not rng:
+    sys.exit("Plex subtitle constructor not found")
+this = int(rng.group(1))
+# registers: this, id, url, lang, addonName, addonLogo, isStreamProvided, headers, label, mask, marker
+lang_reg, label_reg, mask_reg = "v%d" % (this + 3), "v%d" % (this + 8), "v%d" % (this + 9)
+lab = re.search(r'const/16 %s, 0x0\n' % label_reg, blk)
+mask = re.search(r'const/16 %s, 0x80\n' % mask_reg, blk)
+if not (lab and mask):
+    sys.exit("Plex subtitle constructor pattern changed")
+newlab = '    invoke-static {%s}, Lcom/nuvio/tv/ArpxLabel;->forLang(Ljava/lang/String;)Ljava/lang/String;\n\n    move-result-object %s\n' % (lang_reg, label_reg)
+blk2 = blk[:lab.start()] + newlab + blk[lab.end():]
+blk2 = blk2.replace(mask.group(0), "const/16 %s, 0x0\n" % mask_reg, 1)
+t = t[:i] + blk2 + t[j:]
+open(plex, "w", encoding="utf-8").write(t)
+dst = os.path.join(root, "smali_classes4", "com", "nuvio", "tv")
+os.makedirs(dst, exist_ok=True)
+shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "smali", "ArpxLabel.smali"), dst)
+print("patched Plex subtitle label in", plex, "lang", lang_reg, "label", label_reg)
+
+# 4) Server episode match: allow the Plex air date to be up to 6 days off the catalog date (app default: 2).
+#    ARPX often has a different (local / Arabic) air date, so "Plex · ARPX" did not show on some episodes.
+DRIFT_RE = re.compile(
+    r'(->\w+\(Ljava/lang/String;\)Ljava/lang/Long;(?:\n[^\n]*){1,60}?'
+    r'invoke-static(?:/range)? \{v\d+(?: \.\.|,) v\d+\}, Ljava/lang/Math;->abs\(J\)J\n(?:\s*\n|\s*\.line \d+\n)*'
+    r'\s*move-result-wide v\d+\n(?:\s*\n|\s*\.line \d+\n)*\s*const-wide/16 v\d+, )0x2(\n(?:\s*\n|\s*\.line \d+\n)*\s*cmp-long)')
+hits = []
+for dp, dn, fn in os.walk(root):
+    for f in fn:
+        if f.endswith(".smali"):
+            q = os.path.join(dp, f)
+            t = open(q, encoding="utf-8").read()
+            if "Ljava/lang/Math;->abs(J)J" in t and "(Ljava/lang/String;)Ljava/lang/Long;" in t:
+                for m in DRIFT_RE.finditer(t):
+                    hits.append((q, m))
+if len(hits) != 1:
+    sys.exit("air-date drift pattern: %d matches" % len(hits))
+q, m = hits[0]
+t = open(q, encoding="utf-8").read()
+t = t[:m.start()] + m.group(1) + "0x6" + m.group(2) + t[m.end():]
+open(q, "w", encoding="utf-8").write(t)
+print("patched air-date drift 2 -> 6 days in", q)
