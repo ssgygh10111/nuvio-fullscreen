@@ -28,26 +28,34 @@ p = hits[0]
 s = open(p, encoding="utf-8").read()
 print("file:", p)
 
-# const-string vA, "demuxer-max-bytes" ... const-string vB, "67108864" ... invoke-virtual {vX, vA, vB}, ...setOptionString
-pat = re.compile(
-    r'(const-string(?:/jumbo)? (?P<ka>[vp]\d+), "demuxer-max-bytes"\n(?:(?!invoke).*\n)*?'
-    r'\s*const-string(?:/jumbo)? (?P<va>[vp]\d+), )"67108864"(\n(?:(?!invoke).*\n)*?'
-    r'\s*(?P<inv>invoke-virtual \{(?P<obj>[vp]\d+), (?P=ka), (?P=va)\}, (?P<m>L[^;]+;->setOptionString\(Ljava/lang/String;Ljava/lang/String;\)V))\n)')
-m = pat.search(s)
-if not m:
-    i = s.find('"demuxer-max-bytes"')
-    print(s[i-400:i+600])
-    sys.exit("demuxer-max-bytes pattern not found")
-ka, va, obj, meth = m.group("ka"), m.group("va"), m.group("obj"), m.group("m")
-extra = (f'\n    const-string {ka}, "stream-lavf-o"\n\n'
-         f'    const-string {va}, "{LAVF}"\n\n'
-         f'    invoke-virtual {{{obj}, {ka}, {va}}}, {meth}\n')
-s = s[:m.start()] + m.group(1) + f'"{READ_AHEAD}"' + m.group(4) + extra + s[m.end():]
+lines = s.split("\n")
+def find(pred, start=0):
+    for i in range(start, len(lines)):
+        if pred(lines[i]):
+            return i
+    return -1
+INV = re.compile(r'\s*invoke-virtual \{(?P<obj>[vp]\d+), (?P<k>[vp]\d+), (?P<v>[vp]\d+)\}, (?P<m>L[^;]+;->setOptionString\(Ljava/lang/String;Ljava/lang/String;\)[IV])')
 
-pat2 = re.compile(r'(const-string(?:/jumbo)? (?P<ka>[vp]\d+), "demuxer-max-back-bytes"\n(?:(?!invoke).*\n)*?'
-                  r'\s*const-string(?:/jumbo)? [vp]\d+, )"67108864"')
-s, n2 = pat2.subn(lambda mm: mm.group(1) + f'"{BACK}"', s, count=1)
-if n2 != 1:
-    sys.exit("demuxer-max-back-bytes pattern not found")
+# 1) demuxer-max-bytes: 64 MiB -> READ_AHEAD, then add stream-lavf-o right after it
+k = find(lambda l: '"demuxer-max-bytes"' in l)
+if k < 0: sys.exit("demuxer-max-bytes not found")
+inv = find(lambda l: INV.match(l) is not None, k)
+m = INV.match(lines[inv])
+obj, kr, vr, meth = m.group("obj"), m.group("k"), m.group("v"), m.group("m")
+c = find(lambda l: re.match(r'\s*const-string(/jumbo)? %s, "67108864"' % vr, l) is not None, k)
+if c < 0 or c > inv: sys.exit("value register for demuxer-max-bytes not found")
+lines[c] = lines[c].replace('"67108864"', '"%s"' % READ_AHEAD)
+add = ['', '    const-string %s, "stream-lavf-o"' % kr, '', '    const-string %s, "%s"' % (vr, LAVF), '',
+       '    invoke-virtual {%s, %s, %s}, %s' % (obj, kr, vr, meth), '',
+       '    const-string %s, "%s"' % (vr, READ_AHEAD)]
+lines[inv+1:inv+1] = add
+
+# 2) demuxer-max-back-bytes: set BACK right before its call
+k2 = find(lambda l: '"demuxer-max-back-bytes"' in l)
+if k2 < 0: sys.exit("demuxer-max-back-bytes not found")
+inv2 = find(lambda l: INV.match(l) is not None, k2)
+m2 = INV.match(lines[inv2])
+lines[inv2:inv2] = ['    const-string %s, "%s"' % (m2.group("v"), BACK), '']
+s = "\n".join(lines)
 open(p, "w", encoding="utf-8").write(s)
-print("patched: read-ahead", READ_AHEAD, "back", BACK, "+ stream-lavf-o")
+print("patched: read-ahead", READ_AHEAD, "back", BACK, "+ stream-lavf-o via", meth)
