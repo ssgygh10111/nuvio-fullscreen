@@ -1,0 +1,57 @@
+name: "Nuvio TV (newest, betas included)"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find the newest NuvioTV release and its full APK
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY' > info.txt
+          import json, os, subprocess
+          rel = json.loads(subprocess.check_output(["gh", "api", "repos/NuvioMedia/NuvioTV/releases?per_page=20"]))
+          rel = [r for r in rel if not r.get("draft")]
+          rel.sort(key=lambda r: r["published_at"], reverse=True)
+          for r in rel:
+              apks = [a for a in r["assets"] if a["name"].lower().endswith(".apk")]
+              full = [a for a in apks if "full" in a["name"].lower()] or [a for a in apks if "playstore" not in a["name"].lower()]
+              if full:
+                  # prefer the universal / arm64 build
+                  full.sort(key=lambda a: (0 if "universal" in a["name"].lower() else 1 if "arm64" in a["name"].lower() else 2))
+                  print(r["tag_name"]); print(full[0]["browser_download_url"]); print(full[0]["name"])
+                  print(" | ".join(a["name"] for a in apks))
+                  break
+          PY
+          cat info.txt
+          echo "tag=$(sed -n 1p info.txt)" >> "$GITHUB_OUTPUT"
+          echo "url=$(sed -n 2p info.txt)" >> "$GITHUB_OUTPUT"
+          echo "name=$(sed -n 3p info.txt)" >> "$GITHUB_OUTPUT"
+      - name: Skip if already mirrored
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cur=$(gh release view tv -R "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || true)
+          echo "current: $cur"
+          if [ "$cur" = "NuvioTV ${{ steps.find.outputs.tag }}" ]; then echo "skip=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Publish as release "tv" (NuvioTV.apk)
+        if: steps.have.outputs.skip != '1' && steps.find.outputs.url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o NuvioTV.apk "${{ steps.find.outputs.url }}"
+          ls -la NuvioTV.apk
+          gh release delete tv -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create tv NuvioTV.apk -R "$GITHUB_REPOSITORY" --prerelease \
+            --title "NuvioTV ${{ steps.find.outputs.tag }}" \
+            --notes "Official NuvioTV ${{ steps.find.outputs.tag }} (${{ steps.find.outputs.name }}), unchanged, from NuvioMedia/NuvioTV. Includes Plex media servers (Settings > Media servers). Downloader URL: github.com/${{ github.repository }}/releases/download/tv/NuvioTV.apk"
