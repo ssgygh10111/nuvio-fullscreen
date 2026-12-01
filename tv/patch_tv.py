@@ -3,7 +3,8 @@
 libmpv player (Settings > Playback > Internal Engine > Libmpv):
   * read-ahead cache 64 MiB -> 512 MiB (demuxer-max-bytes), back cache 64 -> 32 MiB
   * network: retry on 5xx / drops, and fetch the file in fresh 32 MiB ranged requests
-    (stream-lavf-o), like the desktop/iPhone patches.
+    (stream-lavf-o), like the desktop/iPhone patches; 10 s network timeout
+  * after a stall, resume only with 5 s buffered (cache-pause-wait), not 1 s
 Fails loudly when the code it expects is not there.
 """
 import os, re, sys
@@ -45,9 +46,16 @@ obj, kr, vr, meth = m.group("obj"), m.group("k"), m.group("v"), m.group("m")
 c = find(lambda l: re.match(r'\s*const-string(/jumbo)? %s, "67108864"' % vr, l) is not None, k)
 if c < 0 or c > inv: sys.exit("value register for demuxer-max-bytes not found")
 lines[c] = lines[c].replace('"67108864"', '"%s"' % READ_AHEAD)
-add = ['', '    const-string %s, "stream-lavf-o"' % kr, '', '    const-string %s, "%s"' % (vr, LAVF), '',
-       '    invoke-virtual {%s, %s, %s}, %s' % (obj, kr, vr, meth), '',
-       '    const-string %s, "%s"' % (vr, READ_AHEAD)]
+EXTRA = [("stream-lavf-o", LAVF),
+         # after a stall, wait for 5 s of video instead of 1 s: no more "play 1 s, stop" loops
+         ("cache-pause-wait", "5"),
+         # give up on a dead connection after 10 s (default 60) so the retry starts sooner
+         ("network-timeout", "10")]
+add = []
+for key, val in EXTRA:
+    add += ['', '    const-string %s, "%s"' % (kr, key), '', '    const-string %s, "%s"' % (vr, val), '',
+            '    invoke-virtual {%s, %s, %s}, %s' % (obj, kr, vr, meth)]
+add += ['', '    const-string %s, "%s"' % (vr, READ_AHEAD)]
 lines[inv+1:inv+1] = add
 
 # 2) demuxer-max-back-bytes: set BACK right before its call
