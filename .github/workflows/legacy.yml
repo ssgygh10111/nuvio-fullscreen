@@ -1,0 +1,56 @@
+name: "TV 2 - Nuvio Native Legacy (VRF-Tech, unofficial)"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 */6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find the newest Nuvio Native Legacy release and its full Android APK
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY' > info.txt
+          import json, subprocess
+          rel = json.loads(subprocess.check_output(["gh", "api", "repos/VRF-Tech/nuvio-native-legacy/releases?per_page=20"]))
+          rel = [r for r in rel if not r.get("draft") and "test" not in r["tag_name"].lower()]
+          rel.sort(key=lambda r: r["published_at"], reverse=True)
+          for r in rel:
+              apks = [a for a in r["assets"] if a["name"].lower().endswith(".apk")]
+              full = [a for a in apks if "android" in a["name"].lower() and not any(x in a["name"].lower() for x in ("lite", "debug"))]
+              if full:
+                  full.sort(key=lambda a: a["size"], reverse=True)   # the full build is the big one
+                  print(r["tag_name"]); print(full[0]["browser_download_url"]); print(full[0]["name"])
+                  print(" | ".join(a["name"] for a in r["assets"]))
+                  break
+          PY
+          cat info.txt
+          echo "tag=$(sed -n 1p info.txt)" >> "$GITHUB_OUTPUT"
+          echo "url=$(sed -n 2p info.txt)" >> "$GITHUB_OUTPUT"
+          echo "name=$(sed -n 3p info.txt)" >> "$GITHUB_OUTPUT"
+      - name: Skip if already mirrored
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cur=$(gh release view tv-legacy -R "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || true)
+          echo "current: $cur"
+          if [ "$cur" = "TV 2 (Test) - Nuvio Native Legacy ${{ steps.find.outputs.tag }}" ]; then echo "skip=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Publish as release "tv-legacy" (NuvioLegacy.apk)
+        if: steps.have.outputs.skip != '1' && steps.find.outputs.url != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o NuvioLegacy.apk "${{ steps.find.outputs.url }}"
+          ls -la NuvioLegacy.apk
+          gh release delete tv-legacy -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create tv-legacy NuvioLegacy.apk -R "$GITHUB_REPOSITORY" --prerelease \
+            --title "TV 2 (Test) - Nuvio Native Legacy ${{ steps.find.outputs.tag }}" \
+            --notes "TV 2 - for testing next to TV 1. Unofficial Nuvio rewrite by VRF-Tech (github.com/VRF-Tech/nuvio-native-legacy), ${{ steps.find.outputs.name }}, unchanged. Own app id (space.nuvio.nativelegacy): installs NEXT TO NuvioTV, nothing to uninstall. ExoPlayer with 4 parallel connections always on, DTS/TrueHD audio decoder, Plex sign-in with plex.tv/link. Downloader URL: github.com/${{ github.repository }}/releases/download/tv-legacy/NuvioLegacy.apk"

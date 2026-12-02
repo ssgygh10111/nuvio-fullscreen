@@ -56,5 +56,5 @@ jobs:
         run: |
           gh release delete tv-arpx -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create tv-arpx NuvioTV-ARPX.apk -R "$GITHUB_REPOSITORY" --prerelease \
-            --title "${{ steps.src.outputs.name }} + ARPX" \
-            --notes "Official NuvioTV with the libmpv player tuned for big remux files: 512 MB read-ahead, retry on server errors, fresh 32 MB range requests. Use Settings > Playback > Internal Engine > Libmpv. Signed with our own key: uninstall the official NuvioTV once before installing, and update from this link (the in-app updater can't install over it)."
+            --title "TV 1 (Farm) - ${{ steps.src.outputs.name }} + ARPX" \
+            --notes "TV 1 - the farm TV version (main). Official NuvioTV + ARPX changes: Plex subtitles named 'ARPX عربي' and listed first, Plex · ARPX finds episodes whose air date differs up to 6 days, Libmpv: 512 MB read-ahead + reconnect. Player: ExoPlayer, Parallel Connections 4. Signed with our own key: uninstall the official NuvioTV once before installing, and update from this link (the in-app updater can't install over it). Downloader URL: github.com/${{ github.repository }}/releases/download/tv-arpx/NuvioTV-ARPX.apk"
