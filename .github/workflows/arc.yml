@@ -1,0 +1,56 @@
+name: "TV 3 - Nuvio Arc (ysosrs123 fork, experimental)"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "53 */6 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find the newest Nuvio Arc release (64-bit and 32-bit APKs)
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY' > info.txt
+          import json, subprocess
+          rel = json.loads(subprocess.check_output(["gh", "api", "repos/ysosrs123/NuvioTV-Fork/releases?per_page=20"]))
+          rel = [r for r in rel if not r.get("draft")]
+          rel.sort(key=lambda r: r["published_at"], reverse=True)
+          for r in rel:
+              by = {a["name"]: a["browser_download_url"] for a in r["assets"]}
+              a64, a32 = by.get("app-full-arm64-v8a-release.apk"), by.get("app-full-armeabi-v7a-release.apk")
+              if a64 and a32:
+                  print(r["tag_name"]); print(a64); print(a32)
+                  print(" | ".join(by))
+                  break
+          PY
+          cat info.txt
+          echo "tag=$(sed -n 1p info.txt)" >> "$GITHUB_OUTPUT"
+          echo "u64=$(sed -n 2p info.txt)" >> "$GITHUB_OUTPUT"
+          echo "u32=$(sed -n 3p info.txt)" >> "$GITHUB_OUTPUT"
+      - name: Skip if already mirrored
+        id: have
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cur=$(gh release view tv-arc -R "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || true)
+          echo "current: $cur"
+          if [ "$cur" = "TV 3 (Test) - Nuvio Arc ${{ steps.find.outputs.tag }}" ]; then echo "skip=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Publish as release "tv-arc" (NuvioArc-64.apk, NuvioArc-32.apk)
+        if: steps.have.outputs.skip != '1' && steps.find.outputs.u64 != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -o NuvioArc-64.apk "${{ steps.find.outputs.u64 }}"
+          curl -fsSL -o NuvioArc-32.apk "${{ steps.find.outputs.u32 }}"
+          ls -la NuvioArc-*.apk
+          gh release delete tv-arc -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create tv-arc NuvioArc-64.apk NuvioArc-32.apk -R "$GITHUB_REPOSITORY" --prerelease \
+            --title "TV 3 (Test) - Nuvio Arc ${{ steps.find.outputs.tag }}" \
+            --notes "TV 3 - experimental, for testing. Nuvio Arc ${{ steps.find.outputs.tag }}, a hobby fork of official NuvioTV by ysosrs123 (github.com/ysosrs123/NuvioTV-Fork), unchanged. Installs NEXT TO NuvioTV. Automatic speed-up (up to 8 parallel connections), device assessment and smarter speed test. Try 64-bit first; if it says not compatible, use 32-bit. Downloader: github.com/${{ github.repository }}/releases/download/tv-arc/NuvioArc-64.apk (or NuvioArc-32.apk)"
