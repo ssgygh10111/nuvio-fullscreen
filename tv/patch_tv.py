@@ -92,7 +92,7 @@ if not rng:
 this = int(rng.group(1))
 # registers: this, id, url, lang, addonName, addonLogo, isStreamProvided, headers, label, mask, marker
 lang_reg, label_reg, mask_reg = "v%d" % (this + 3), "v%d" % (this + 8), "v%d" % (this + 9)
-lab = re.search(r'const/16 %s, 0x0\n' % label_reg, blk)
+lab = re.search(r'const(?:/4|/16) %s, 0x0\n' % label_reg, blk)
 mask = re.search(r'const/16 %s, 0x80\n' % mask_reg, blk)
 if not (lab and mask):
     sys.exit("Plex subtitle constructor pattern changed")
@@ -110,8 +110,8 @@ print("patched Plex subtitle label in", plex, "lang", lang_reg, "label", label_r
 #    ARPX often has a different (local / Arabic) air date, so "Plex · ARPX" did not show on some episodes.
 DRIFT_RE = re.compile(
     r'(->\w+\(Ljava/lang/String;\)Ljava/lang/Long;(?:\n[^\n]*){1,60}?'
-    r'invoke-static(?:/range)? \{v\d+(?: \.\.|,) v\d+\}, Ljava/lang/Math;->abs\(J\)J\n(?:\s*\n|\s*\.line \d+\n)*'
-    r'\s*move-result-wide v\d+\n(?:\s*\n|\s*\.line \d+\n)*\s*const-wide/16 v\d+, )0x2(\n(?:\s*\n|\s*\.line \d+\n)*\s*cmp-long)')
+    r'invoke-static(?:/range)? \{[vp]\d+(?: \.\.|,) [vp]\d+\}, Ljava/lang/Math;->abs\(J\)J\n(?:\s*\n|\s*\.line \d+\n)*'
+    r'\s*move-result-wide [vp]\d+\n(?:\s*\n|\s*\.line \d+\n)*\s*const-wide/16 [vp]\d+, )0x2(\n(?:\s*\n|\s*\.line \d+\n)*\s*cmp-long)')
 hits = []
 for dp, dn, fn in os.walk(root):
     for f in fn:
