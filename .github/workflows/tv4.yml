@@ -1,0 +1,76 @@
+name: "TV 4 - NuvioTV ARPX (TV 1 + recommended defaults + memory cleanup)"
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Nuvio TV (newest, betas included)"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Get the mirrored official NuvioTV APK
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=$(gh release view tv -R "$GITHUB_REPOSITORY" --json name -q .name)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          cur=$(gh release view tv4 -R "$GITHUB_REPOSITORY" --json name -q .name 2>/dev/null || true)
+          echo "current=$cur" >> "$GITHUB_OUTPUT"
+          gh release download tv -R "$GITHUB_REPOSITORY" -p NuvioTV.apk -O official.apk
+          ls -la official.apk
+      - name: Patch, add the TV 4 code, sign
+        if: steps.src.outputs.current != format('TV 4 - {0} + ARPX', steps.src.outputs.name) || github.event_name == 'workflow_dispatch'
+        run: |
+          set -e
+          curl -fsSL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/apktool_2.12.1.jar
+          java -jar apktool.jar d -f -r official.apk -o dec
+          python3 tv/patch_tv.py dec
+          python3 tv/tv4/patch_tv4.py dec
+          java -jar apktool.jar b dec -o unsigned.apk
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          PLAT=$(ls -d $ANDROID_HOME/platforms/android-* | sort -V | tail -1)
+          echo "build-tools: $BT  platform: $PLAT"
+          # compile com.arpx.tv4.Arpx and add it as the next classesN.dex
+          mkdir -p tv4cls tv4dex
+          javac --release 8 -nowarn -cp "$PLAT/android.jar" -d tv4cls tv/tv4/src/com/arpx/tv4/Arpx.java
+          $BT/d8 --release --min-api 23 --lib "$PLAT/android.jar" --output tv4dex $(find tv4cls -name '*.class')
+          n=$(unzip -l unsigned.apk | grep -oE 'classes[0-9]*\.dex$' | sed -E 's/classes([0-9]*)\.dex/\1/' | sed 's/^$/1/' | sort -n | tail -1)
+          next=$((n + 1))
+          echo "existing dex files: $n, adding classes$next.dex"
+          cp tv4dex/classes.dex "classes$next.dex"
+          zip -0 unsigned.apk "classes$next.dex"
+          $BT/zipalign -p -f 4 unsigned.apk aligned.apk
+          if [ -n "${{ secrets.TV_KEY_PASS }}" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in tv/arpx-tv.jks.enc -out key.jks -pass env:KP
+            $BT/apksigner sign --ks key.jks --ks-key-alias arpx --ks-pass env:KP --key-pass env:KP --out NuvioTV-ARPX-4.apk aligned.apk
+          else
+            echo "::warning::TV_KEY_PASS secret missing: test build signed with a throwaway key"
+            keytool -genkeypair -keystore tmp.jks -alias t -keyalg RSA -validity 1000 -storepass tmp12345 -keypass tmp12345 -dname CN=test
+            $BT/apksigner sign --ks tmp.jks --ks-pass pass:tmp12345 --out NuvioTV-ARPX-4.apk aligned.apk
+          fi
+          $BT/apksigner verify NuvioTV-ARPX-4.apk
+          # sanity: the new class is inside and the hooks point at it
+          $BT/dexdump "classes$next.dex" | grep -E "Class descriptor|name *: '(onAppCreate|afterPlayerRelease)'" 
+          ls -la NuvioTV-ARPX-4.apk
+        env:
+          KP: ${{ secrets.TV_KEY_PASS }}
+      - name: Publish release "tv4"
+        if: steps.src.outputs.current != format('TV 4 - {0} + ARPX', steps.src.outputs.name) || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete tv4 -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create tv4 NuvioTV-ARPX-4.apk -R "$GITHUB_REPOSITORY" --prerelease \
+            --title "TV 4 - ${{ steps.src.outputs.name }} + ARPX" \
+            --notes "TV 4 = TV 1 (official NuvioTV + ARPX changes) plus: recommended player settings applied once (custom network + parallel connections on, 4 connections, 8 MB chunks, ExoPlayer native memory off, HTTP/2 off, no automatic switch to libmpv; all still changeable in Settings), and memory clean-up every time a video closes. Same app and key as TV 1: installs over TV 1 and keeps sign-in, Plex and settings. Downloader URL: github.com/${{ github.repository }}/releases/download/tv4/NuvioTV-ARPX-4.apk"
