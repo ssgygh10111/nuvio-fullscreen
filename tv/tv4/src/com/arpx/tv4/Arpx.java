@@ -48,9 +48,7 @@ import java.util.Map;
  *     - low-RAM guard: when the TV says free memory is getting low while a player is open, the app's caches
  *       (images) are dropped through onTrimMemory, at most once a minute;
  *     - every 20 minutes of an open player, the same cache drop;
- *     - a memory log, Download/ARPX-memory.txt: total RAM once per start, then one line a minute
- *       (free RAM, Nuvio's memory, video open or not) plus every event above and every memory warning
- *       the TV sends, so a freeze or reboot can be traced afterwards.
+ *     - memory notes go to the Android system log only (logcat), no file on the TV's storage.
  */
 public final class Arpx {
     private static final String TAG = "ArpxTV4";
@@ -206,7 +204,6 @@ public final class Arpx {
 
     private static final long MB = 1024L * 1024L;
     private static final long CLEAN_EVERY_MS = 20L * 60L * 1000L;
-    private static final long LOG_MAX_BYTES = 512L * 1024L;
 
     private static volatile long lastPlayerCreate;
     private static volatile long lastPlayerRelease;
@@ -214,9 +211,6 @@ public final class Arpx {
     private static volatile boolean selfTrim;
     private static Context appCtx;
     private static Handler watchHandler;
-    private static Uri logUri;
-    private static File logFile;
-    private static final Object logLock = new Object();
 
     /** Called at the end of the ExoPlayerImpl constructor. */
     public static void onPlayerCreated() {
@@ -344,64 +338,9 @@ public final class Arpx {
         h.post(new Runnable() { @Override public void run() { line(">> " + what); } });
     }
 
+    /** Android system log only (logcat): nothing is written to the TV's storage. */
     private static void line(String text) {
-        synchronized (logLock) {
-            try {
-                String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date());
-                byte[] data = (ts + "  " + text + "\n").getBytes(StandardCharsets.UTF_8);
-                OutputStream os = openLog();
-                if (os == null) return;
-                try { os.write(data); } finally { os.close(); }
-            } catch (Throwable t) {
-                Log.w(TAG, "log write", t);
-            }
-        }
-    }
-
-    private static OutputStream openLog() throws Exception {
-        String name = "ARPX-memory.txt";
-        if (Build.VERSION.SDK_INT >= 29) {
-            ContentResolver cr = appCtx.getContentResolver();
-            Uri col = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-            if (logUri == null) {
-                long size = 0;
-                try (Cursor c = cr.query(col, new String[]{MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE},
-                        MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[]{name}, null)) {
-                    if (c != null && c.moveToFirst()) {
-                        logUri = Uri.withAppendedPath(col, String.valueOf(c.getLong(0)));
-                        size = c.getLong(1);
-                    }
-                }
-                if (logUri == null) {
-                    ContentValues v = new ContentValues();
-                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                    v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
-                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/");
-                    logUri = cr.insert(col, v);
-                    if (logUri == null) return null;
-                } else if (size > LOG_MAX_BYTES) {
-                    OutputStream t = cr.openOutputStream(logUri, "wt");
-                    if (t != null) t.close();
-                }
-            }
-            try {
-                android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(logUri, "rw");
-                if (pfd == null) return null;
-                FileOutputStream fos = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd);
-                fos.getChannel().position(fos.getChannel().size());   // append
-                return fos;
-            } catch (Throwable t) {
-                logUri = null;           // file was deleted by hand: make a new one next time
-                throw t;
-            }
-        }
-        if (logFile == null) {
-            File dir = appCtx.getExternalFilesDir(null);
-            if (dir == null) dir = appCtx.getFilesDir();
-            logFile = new File(dir, name);
-            if (logFile.length() > LOG_MAX_BYTES) logFile.delete();
-        }
-        return new FileOutputStream(logFile, true);
+        Log.i(TAG, text);
     }
 
     private static String trimName(int level) {
