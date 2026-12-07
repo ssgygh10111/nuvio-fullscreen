@@ -1,7 +1,19 @@
 package com.arpx.tv4;
 
+import android.app.ActivityManager;
 import android.app.Application;
 import android.content.ComponentCallbacks2;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Debug;
+import android.os.HandlerThread;
+import android.os.Process;
+import android.os.SystemClock;
+import android.provider.MediaStore;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
@@ -12,6 +24,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -25,6 +43,14 @@ import java.util.Map;
  *     HTTP/2 off, no automatic switch to libmpv.
  *  2) afterPlayerRelease: called after every ExoPlayer.release(): asks the app to drop its in-memory caches
  *     (images etc. via onTrimMemory) and runs the garbage collector, so memory goes back down after a video.
+ *  3) Memory watch (background thread, lowest priority), never touches the player or forces a GC while a
+ *     video is open:
+ *     - low-RAM guard: when the TV says free memory is getting low while a player is open, the app's caches
+ *       (images) are dropped through onTrimMemory, at most once a minute;
+ *     - every 20 minutes of an open player, the same cache drop;
+ *     - a memory log, Download/ARPX-memory.txt: total RAM once per start, then one line a minute
+ *       (free RAM, Nuvio's memory, video open or not) plus every event above and every memory warning
+ *       the TV sends, so a freeze or reboot can be traced afterwards.
  */
 public final class Arpx {
     private static final String TAG = "ArpxTV4";
@@ -51,6 +77,8 @@ public final class Arpx {
             Log.i(TAG, "recommended player settings applied");
         } catch (Throwable t) {
             Log.w(TAG, "defaults not applied", t);
+        } finally {
+            startWatch(ctx);
         }
     }
 
@@ -142,6 +170,8 @@ public final class Arpx {
     private static long lastCleanup;
 
     public static void afterPlayerRelease() {
+        lastPlayerRelease = SystemClock.elapsedRealtime();
+        event("video closed");
         try {
             long now = System.currentTimeMillis();
             if (now - lastCleanup < 3000) return;
@@ -169,6 +199,221 @@ public final class Arpx {
             }, 1500);
         } catch (Throwable t) {
             Log.w(TAG, "cleanup failed", t);
+        }
+    }
+
+    // ------------------------------------------------------------------ memory watch + log
+
+    private static final long MB = 1024L * 1024L;
+    private static final long CLEAN_EVERY_MS = 20L * 60L * 1000L;
+    private static final long LOG_MAX_BYTES = 512L * 1024L;
+
+    private static volatile long lastPlayerCreate;
+    private static volatile long lastPlayerRelease;
+    private static volatile long lastCacheDrop;
+    private static volatile boolean selfTrim;
+    private static Context appCtx;
+    private static Handler watchHandler;
+    private static Uri logUri;
+    private static File logFile;
+    private static final Object logLock = new Object();
+
+    /** Called at the end of the ExoPlayerImpl constructor. */
+    public static void onPlayerCreated() {
+        lastPlayerCreate = SystemClock.elapsedRealtime();
+        event("video opened");
+    }
+
+    private static boolean playerOpen() {
+        return lastPlayerCreate != 0 && lastPlayerCreate > lastPlayerRelease;
+    }
+
+    private static void startWatch(Context ctx) {
+        try {
+            if (watchHandler != null) return;
+            appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            HandlerThread ht = new HandlerThread("arpx-memwatch", Process.THREAD_PRIORITY_LOWEST);
+            ht.start();
+            watchHandler = new Handler(ht.getLooper());
+            appCtx.registerComponentCallbacks(new ComponentCallbacks2() {
+                @Override public void onTrimMemory(int level) {
+                    if (!selfTrim) event("TV memory warning: " + trimName(level));
+                }
+                @Override public void onConfigurationChanged(Configuration c) {}
+                @Override public void onLowMemory() { if (!selfTrim) event("TV memory warning: LOW MEMORY"); }
+            });
+            watchHandler.post(new Runnable() { @Override public void run() { header(); } });
+            watchHandler.postDelayed(new Runnable() {
+                long lastLine;
+                @Override public void run() {
+                    long next = 60_000L;
+                    try {
+                        long now = SystemClock.elapsedRealtime();
+                        ActivityManager.MemoryInfo mi = memInfo();
+                        boolean open = playerOpen();
+                        boolean low = mi != null && (mi.lowMemory || mi.availMem < mi.threshold + mi.threshold / 2);
+                        if (open) next = low ? 15_000L : 30_000L;
+                        if (now - lastLine >= 60_000L || low) {
+                            lastLine = now;
+                            line(sample(mi, open, low));
+                        }
+                        if (open && low && now - lastCacheDrop > 60_000L) {
+                            dropCaches("RAM low -> cleared cache");
+                        } else if (open && now - lastPlayerCreate >= CLEAN_EVERY_MS
+                                && now - lastCacheDrop >= CLEAN_EVERY_MS) {
+                            dropCaches("20 min -> cleared cache");
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "watch", t);
+                    }
+                    watchHandler.postDelayed(this, next);
+                }
+            }, 20_000L);
+        } catch (Throwable t) {
+            Log.w(TAG, "watch not started", t);
+        }
+    }
+
+    /** Drops in-memory caches (images...) through the app's own trim callbacks. No forced GC. */
+    private static void dropCaches(final String why) {
+        lastCacheDrop = SystemClock.elapsedRealtime();
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    Application app = currentApp();
+                    if (app == null) return;
+                    selfTrim = true;
+                    try { app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND); } finally { selfTrim = false; }
+                    event(why);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static ActivityManager.MemoryInfo memInfo() {
+        try {
+            ActivityManager am = (ActivityManager) appCtx.getSystemService(Context.ACTIVITY_SERVICE);
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return mi;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String sample(ActivityManager.MemoryInfo mi, boolean open, boolean low) {
+        Runtime rt = Runtime.getRuntime();
+        StringBuilder b = new StringBuilder();
+        b.append(open ? "video ON " : "video off");
+        if (mi != null) b.append(" | free RAM ").append(mi.availMem / MB).append(" MB");
+        b.append(" | Nuvio ").append(rssMb()).append(" MB");
+        b.append(" (java ").append((rt.totalMemory() - rt.freeMemory()) / MB);
+        b.append(", native ").append(Debug.getNativeHeapAllocatedSize() / MB).append(")");
+        if (low) b.append(" | LOW");
+        return b.toString();
+    }
+
+    private static long rssMb() {
+        try (BufferedReader r = new BufferedReader(new FileReader("/proc/self/status"))) {
+            String l;
+            while ((l = r.readLine()) != null) {
+                if (l.startsWith("VmRSS:")) return Long.parseLong(l.replaceAll("[^0-9]", "")) / 1024L;
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    private static void header() {
+        ActivityManager.MemoryInfo mi = memInfo();
+        long upMin = SystemClock.elapsedRealtime() / 60_000L;
+        StringBuilder b = new StringBuilder("\n===== Nuvio started");
+        b.append(" | ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL);
+        b.append(" | Android ").append(Build.VERSION.RELEASE);
+        if (mi != null) {
+            b.append(" | total RAM ").append(mi.totalMem / MB).append(" MB");
+            b.append(" | TV low-memory line ").append(mi.threshold / MB).append(" MB");
+        }
+        b.append(" | app limit ").append(Runtime.getRuntime().maxMemory() / MB).append(" MB");
+        b.append(" | TV on for ").append(upMin).append(" min");
+        line(b.toString());
+    }
+
+    private static void event(final String what) {
+        Handler h = watchHandler;
+        if (h == null) return;
+        h.post(new Runnable() { @Override public void run() { line(">> " + what); } });
+    }
+
+    private static void line(String text) {
+        synchronized (logLock) {
+            try {
+                String ts = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date());
+                byte[] data = (ts + "  " + text + "\n").getBytes(StandardCharsets.UTF_8);
+                OutputStream os = openLog();
+                if (os == null) return;
+                try { os.write(data); } finally { os.close(); }
+            } catch (Throwable t) {
+                Log.w(TAG, "log write", t);
+            }
+        }
+    }
+
+    private static OutputStream openLog() throws Exception {
+        String name = "ARPX-memory.txt";
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver cr = appCtx.getContentResolver();
+            Uri col = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+            if (logUri == null) {
+                long size = 0;
+                try (Cursor c = cr.query(col, new String[]{MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE},
+                        MediaStore.MediaColumns.DISPLAY_NAME + "=?", new String[]{name}, null)) {
+                    if (c != null && c.moveToFirst()) {
+                        logUri = Uri.withAppendedPath(col, String.valueOf(c.getLong(0)));
+                        size = c.getLong(1);
+                    }
+                }
+                if (logUri == null) {
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                    v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/");
+                    logUri = cr.insert(col, v);
+                    if (logUri == null) return null;
+                } else if (size > LOG_MAX_BYTES) {
+                    OutputStream t = cr.openOutputStream(logUri, "wt");
+                    if (t != null) t.close();
+                }
+            }
+            try {
+                android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(logUri, "rw");
+                if (pfd == null) return null;
+                FileOutputStream fos = new android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd);
+                fos.getChannel().position(fos.getChannel().size());   // append
+                return fos;
+            } catch (Throwable t) {
+                logUri = null;           // file was deleted by hand: make a new one next time
+                throw t;
+            }
+        }
+        if (logFile == null) {
+            File dir = appCtx.getExternalFilesDir(null);
+            if (dir == null) dir = appCtx.getFilesDir();
+            logFile = new File(dir, name);
+            if (logFile.length() > LOG_MAX_BYTES) logFile.delete();
+        }
+        return new FileOutputStream(logFile, true);
+    }
+
+    private static String trimName(int level) {
+        switch (level) {
+            case 5: return "running moderate (5)";
+            case 10: return "running LOW (10)";
+            case 15: return "running CRITICAL (15)";
+            case 20: return "ui hidden (20)";
+            case 40: return "background (40)";
+            case 60: return "moderate (60)";
+            case 80: return "complete (80)";
+            default: return "level " + level;
         }
     }
 
